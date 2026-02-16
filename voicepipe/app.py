@@ -297,7 +297,7 @@ def build_app():
                             clearInterval(window.__voicepipe_autoplay_timer);
                             window.__voicepipe_autoplay_timer = null;
                         }
-                    }, 20000);
+                    }, 120000);
                 }
             } catch (_) {}
             return args;
@@ -581,13 +581,39 @@ def build_app():
                 audio_emitted = False
                 queued_tts_chunks: list[tuple[int, np.ndarray, float]] = []
                 next_audio_emit_at = 0.0
+                min_first_chunk_s = 0.9
+                min_next_chunk_s = 0.6
+                min_gap_s = 0.25
+                first_chunk_played = False
+                batch_sr: int | None = None
+                batch_parts: list[np.ndarray] = []
+                batch_dur_s = 0.0
 
                 def _enqueue_tts_chunk(sr: int, audio: np.ndarray) -> None:
+                    nonlocal batch_sr, batch_dur_s
                     chunk = np.asarray(audio, dtype=np.float32).reshape(-1)
                     if chunk.size == 0:
                         return
                     duration_s = float(chunk.shape[0]) / float(sr)
-                    queued_tts_chunks.append((int(sr), chunk, duration_s))
+                    if batch_sr is None:
+                        batch_sr = int(sr)
+                    elif batch_sr != int(sr):
+                        raise RuntimeError(f"TTS sample rate changed from {batch_sr} to {sr}")
+                    batch_parts.append(chunk)
+                    batch_dur_s += duration_s
+
+                def _flush_tts_batch(force: bool = False) -> None:
+                    nonlocal batch_sr, batch_parts, batch_dur_s
+                    if batch_sr is None or not batch_parts:
+                        return
+                    threshold = min_next_chunk_s if first_chunk_played else min_first_chunk_s
+                    if (not force) and batch_dur_s < threshold:
+                        return
+                    merged = np.concatenate(batch_parts, axis=0)
+                    queued_tts_chunks.append((batch_sr, merged, batch_dur_s))
+                    batch_sr = None
+                    batch_parts = []
+                    batch_dur_s = 0.0
                 updated_msgs = _append_turn(messages, user_text, assistant_acc)
                 stream_error: Exception | None = None
                 try:
@@ -610,14 +636,16 @@ def build_app():
                                 speed=cfg1.tts.kokoro.speed,
                             )
                             _enqueue_tts_chunk(chunk_sr, chunk_audio)
+                            _flush_tts_batch(force=False)
                             updated_msgs = _append_turn(messages, user_text, assistant_acc)
 
                         updated_msgs = _append_turn(messages, user_text, assistant_acc)
                         now = time.monotonic()
                         if queued_tts_chunks and now >= next_audio_emit_at:
                             out_sr, out_audio, out_dur = queued_tts_chunks.pop(0)
-                            next_audio_emit_at = now + max(0.05, out_dur - 0.05)
+                            next_audio_emit_at = now + max(min_gap_s, out_dur - 0.05)
                             audio_emitted = True
+                            first_chunk_played = True
                             yield _emit(updated_msgs, "Speaking… (parallel TTS)", (out_sr, out_audio), _mic_badge_html(False, "idle"))
                         elif len(assistant_acc) % 40 < len(delta):  # small throttle
                             yield _emit(updated_msgs, "Thinking… (LLM stream)", gr.skip(), _mic_badge_html(False, "idle"))
@@ -662,6 +690,7 @@ def build_app():
                         speed=cfg1.tts.kokoro.speed,
                     )
                     _enqueue_tts_chunk(tail_sr, tail_audio)
+                _flush_tts_batch(force=True)
 
                 if not audio_emitted and not queued_tts_chunks:
                     tts_text = sanitize_for_tts(assistant_text)
@@ -671,6 +700,7 @@ def build_app():
                         speed=cfg1.tts.kokoro.speed,
                     )
                     _enqueue_tts_chunk(fallback_sr, fallback_audio)
+                    _flush_tts_batch(force=True)
 
                 final_audio = gr.skip()
                 while queued_tts_chunks:
@@ -679,8 +709,9 @@ def build_app():
                         time.sleep(min(0.1, next_audio_emit_at - now))
                         continue
                     out_sr, out_audio, out_dur = queued_tts_chunks.pop(0)
-                    next_audio_emit_at = time.monotonic() + max(0.05, out_dur - 0.05)
+                    next_audio_emit_at = time.monotonic() + max(min_gap_s, out_dur - 0.05)
                     audio_emitted = True
+                    first_chunk_played = True
                     final_audio = (out_sr, out_audio)
                     yield _emit(final_msgs, "Speaking… (parallel TTS)", final_audio, _mic_badge_html(False, "idle"))
                 if not audio_emitted:
