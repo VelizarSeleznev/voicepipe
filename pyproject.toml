@@ -1,0 +1,35 @@
+[project]
+name = "voicepipe"
+version = "0.1.0"
+description = "Local macOS voice chat: STT (RU) -> LM Studio LLM -> Kokoro TTS (EN)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "faster-whisper>=1.1.0",
+  "gradio>=4.0.0",
+  "httpx>=0.27.0",
+  "numpy>=1.26.0",
+  "pykokoro>=0.6.0",
+  "scipy>=1.11.0",
+  "setuptools>=70.0.0",
+  "soundfile>=0.12.1",
+  "sounddevice>=0.4.7",
+  "webrtcvad>=2.0.10",
+  "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=70.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["voicepipe*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
