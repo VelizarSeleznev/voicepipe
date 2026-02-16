@@ -279,6 +279,31 @@ def build_app():
             manual_audio = gr.Audio(sources=["microphone", "upload"], type="numpy", label="Record audio (manual)")
             send_manual = gr.Button("Send manual audio")
 
+        autoplay_js = """
+        (...args) => {
+            try {
+                const kick = () => {
+                    document.querySelectorAll("audio").forEach((el) => {
+                        el.autoplay = true;
+                        const p = el.play();
+                        if (p && typeof p.catch === "function") p.catch(() => {});
+                    });
+                };
+                kick();
+                if (!window.__voicepipe_autoplay_timer) {
+                    window.__voicepipe_autoplay_timer = setInterval(kick, 300);
+                    setTimeout(() => {
+                        if (window.__voicepipe_autoplay_timer) {
+                            clearInterval(window.__voicepipe_autoplay_timer);
+                            window.__voicepipe_autoplay_timer = null;
+                        }
+                    }, 20000);
+                }
+            } catch (_) {}
+            return args;
+        }
+        """
+
         def _panel_visibility(mode: str):
             is_vad = mode.startswith("Auto")
             return gr.update(visible=is_vad), gr.update(visible=not is_vad)
@@ -554,19 +579,15 @@ def build_app():
                 assistant_acc = ""
                 tts_pending = ""
                 audio_emitted = False
-                tts_audio_sr: int | None = None
-                tts_audio_parts: list[np.ndarray] = []
+                queued_tts_chunks: list[tuple[int, np.ndarray, float]] = []
+                next_audio_emit_at = 0.0
 
-                def _append_tts_chunk(sr: int, audio: np.ndarray) -> None:
-                    nonlocal tts_audio_sr
+                def _enqueue_tts_chunk(sr: int, audio: np.ndarray) -> None:
                     chunk = np.asarray(audio, dtype=np.float32).reshape(-1)
                     if chunk.size == 0:
                         return
-                    if tts_audio_sr is None:
-                        tts_audio_sr = int(sr)
-                    elif tts_audio_sr != int(sr):
-                        raise RuntimeError(f"TTS sample rate changed from {tts_audio_sr} to {sr}")
-                    tts_audio_parts.append(chunk)
+                    duration_s = float(chunk.shape[0]) / float(sr)
+                    queued_tts_chunks.append((int(sr), chunk, duration_s))
                 updated_msgs = _append_turn(messages, user_text, assistant_acc)
                 stream_error: Exception | None = None
                 try:
@@ -588,18 +609,17 @@ def build_app():
                                 voice=cfg1.tts.kokoro.voice,
                                 speed=cfg1.tts.kokoro.speed,
                             )
-                            audio_emitted = True
-                            _append_tts_chunk(chunk_sr, chunk_audio)
+                            _enqueue_tts_chunk(chunk_sr, chunk_audio)
                             updated_msgs = _append_turn(messages, user_text, assistant_acc)
-                            yield _emit(
-                                updated_msgs,
-                                "Synthesizing voice…",
-                                gr.skip(),
-                                _mic_badge_html(False, "idle"),
-                            )
 
                         updated_msgs = _append_turn(messages, user_text, assistant_acc)
-                        if len(assistant_acc) % 40 < len(delta):  # small throttle
+                        now = time.monotonic()
+                        if queued_tts_chunks and now >= next_audio_emit_at:
+                            out_sr, out_audio, out_dur = queued_tts_chunks.pop(0)
+                            next_audio_emit_at = now + max(0.05, out_dur - 0.05)
+                            audio_emitted = True
+                            yield _emit(updated_msgs, "Speaking… (parallel TTS)", (out_sr, out_audio), _mic_badge_html(False, "idle"))
+                        elif len(assistant_acc) % 40 < len(delta):  # small throttle
                             yield _emit(updated_msgs, "Thinking… (LLM stream)", gr.skip(), _mic_badge_html(False, "idle"))
                 except Exception as stream_exc:
                     stream_error = stream_exc
@@ -641,21 +661,30 @@ def build_app():
                         voice=cfg1.tts.kokoro.voice,
                         speed=cfg1.tts.kokoro.speed,
                     )
-                    audio_emitted = True
-                    _append_tts_chunk(tail_sr, tail_audio)
+                    _enqueue_tts_chunk(tail_sr, tail_audio)
 
-                if not audio_emitted:
+                if not audio_emitted and not queued_tts_chunks:
                     tts_text = sanitize_for_tts(assistant_text)
                     fallback_sr, fallback_audio = pipe.tts.synthesize(
                         tts_text,
                         voice=cfg1.tts.kokoro.voice,
                         speed=cfg1.tts.kokoro.speed,
                     )
-                    _append_tts_chunk(fallback_sr, fallback_audio)
+                    _enqueue_tts_chunk(fallback_sr, fallback_audio)
 
-                final_audio = None
-                if tts_audio_sr is not None and tts_audio_parts:
-                    final_audio = (tts_audio_sr, np.concatenate(tts_audio_parts, axis=0))
+                final_audio = gr.skip()
+                while queued_tts_chunks:
+                    now = time.monotonic()
+                    if now < next_audio_emit_at:
+                        time.sleep(min(0.1, next_audio_emit_at - now))
+                        continue
+                    out_sr, out_audio, out_dur = queued_tts_chunks.pop(0)
+                    next_audio_emit_at = time.monotonic() + max(0.05, out_dur - 0.05)
+                    audio_emitted = True
+                    final_audio = (out_sr, out_audio)
+                    yield _emit(final_msgs, "Speaking… (parallel TTS)", final_audio, _mic_badge_html(False, "idle"))
+                if not audio_emitted:
+                    final_audio = None
                 yield _emit(final_msgs, "Done.", final_audio, _mic_badge_html(False, "idle"))
             except Exception as e:
                 yield _emit(messages, f"Error: {e}", None, _mic_badge_html(False, "error"))
@@ -687,6 +716,7 @@ def build_app():
                 kokoro_speed,
             ],
             outputs=[chatbot, history_state, status, audio_out, mic_status],
+            js=autoplay_js,
         )
 
         def _send_manual_turn(
@@ -815,6 +845,7 @@ def build_app():
                 kokoro_speed,
             ],
             outputs=[chatbot, history_state, status, audio_out, mic_status],
+            js=autoplay_js,
         )
 
         demo.load(_panel_visibility, inputs=[recording_mode], outputs=[vad_panel, manual_panel])
