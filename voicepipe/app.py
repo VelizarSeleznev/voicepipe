@@ -9,7 +9,7 @@ import numpy as np
 
 from .config import AppConfig, load_config, save_config
 from .llm.lmstudio import LmStudioClient, LmStudioOptions, SYSTEM_PROMPT
-from .pipeline import VoicePipeline, normalize_audio_to_16k_f32, pcm16_to_wav_bytes
+from .pipeline import VoicePipeline, normalize_audio_to_16k_f32
 from .text.sanitize import sanitize_for_tts
 
 
@@ -86,15 +86,6 @@ def _mic_badge_html(
         f"<div style='display:inline-block;padding:6px 10px;border-radius:10px;"
         f"background:{color};color:#fff;font-weight:700'>🎙 Mic: {state}{suffix}</div>"
     )
-
-
-def _audio_np_to_wav_bytes(sr: int, audio: np.ndarray) -> bytes:
-    x = np.asarray(audio)
-    if x.ndim == 2:
-        x = x.mean(axis=1)
-    if x.dtype != np.int16:
-        x = (np.clip(x.astype(np.float32), -1.0, 1.0) * 32767.0).astype(np.int16)
-    return pcm16_to_wav_bytes(x, sr=int(sr))
 
 
 def _consume_complete_sentences(buffer: str) -> tuple[list[str], str]:
@@ -278,7 +269,7 @@ def build_app():
         mic_status = gr.HTML(_mic_badge_html(False, "idle"))
         chatbot = gr.Chatbot(label="Chat")
         history_state = gr.State([])
-        audio_out = gr.Audio(label="Assistant audio", autoplay=True, streaming=True, format="wav")
+        audio_out = gr.Audio(label="Assistant audio", autoplay=True)
 
         with gr.Row():
             start_turn = gr.Button("Start voice turn", variant="primary")
@@ -563,6 +554,19 @@ def build_app():
                 assistant_acc = ""
                 tts_pending = ""
                 audio_emitted = False
+                tts_audio_sr: int | None = None
+                tts_audio_parts: list[np.ndarray] = []
+
+                def _append_tts_chunk(sr: int, audio: np.ndarray) -> None:
+                    nonlocal tts_audio_sr
+                    chunk = np.asarray(audio, dtype=np.float32).reshape(-1)
+                    if chunk.size == 0:
+                        return
+                    if tts_audio_sr is None:
+                        tts_audio_sr = int(sr)
+                    elif tts_audio_sr != int(sr):
+                        raise RuntimeError(f"TTS sample rate changed from {tts_audio_sr} to {sr}")
+                    tts_audio_parts.append(chunk)
                 updated_msgs = _append_turn(messages, user_text, assistant_acc)
                 stream_error: Exception | None = None
                 try:
@@ -585,11 +589,12 @@ def build_app():
                                 speed=cfg1.tts.kokoro.speed,
                             )
                             audio_emitted = True
+                            _append_tts_chunk(chunk_sr, chunk_audio)
                             updated_msgs = _append_turn(messages, user_text, assistant_acc)
                             yield _emit(
                                 updated_msgs,
-                                "Speaking… (streaming TTS)",
-                                _audio_np_to_wav_bytes(chunk_sr, chunk_audio),
+                                "Synthesizing voice…",
+                                gr.skip(),
                                 _mic_badge_html(False, "idle"),
                             )
 
@@ -637,12 +642,7 @@ def build_app():
                         speed=cfg1.tts.kokoro.speed,
                     )
                     audio_emitted = True
-                    yield _emit(
-                        final_msgs,
-                        "Speaking… (streaming TTS)",
-                        _audio_np_to_wav_bytes(tail_sr, tail_audio),
-                        _mic_badge_html(False, "idle"),
-                    )
+                    _append_tts_chunk(tail_sr, tail_audio)
 
                 if not audio_emitted:
                     tts_text = sanitize_for_tts(assistant_text)
@@ -651,14 +651,12 @@ def build_app():
                         voice=cfg1.tts.kokoro.voice,
                         speed=cfg1.tts.kokoro.speed,
                     )
-                    yield _emit(
-                        final_msgs,
-                        "Speaking… (streaming TTS)",
-                        _audio_np_to_wav_bytes(fallback_sr, fallback_audio),
-                        _mic_badge_html(False, "idle"),
-                    )
+                    _append_tts_chunk(fallback_sr, fallback_audio)
 
-                yield _emit(final_msgs, "Done.", gr.skip(), _mic_badge_html(False, "idle"))
+                final_audio = None
+                if tts_audio_sr is not None and tts_audio_parts:
+                    final_audio = (tts_audio_sr, np.concatenate(tts_audio_parts, axis=0))
+                yield _emit(final_msgs, "Done.", final_audio, _mic_badge_html(False, "idle"))
             except Exception as e:
                 yield _emit(messages, f"Error: {e}", None, _mic_badge_html(False, "error"))
 
@@ -785,7 +783,7 @@ def build_app():
             return _emit(
                 final_msgs,
                 f"Done. (manual audio {duration_s:.1f}s, {dbfs:.1f} dBFS)",
-                _audio_np_to_wav_bytes(res.audio_sr, res.audio),
+                (res.audio_sr, res.audio),
                 _mic_badge_html(False, "manual complete"),
             )
 
