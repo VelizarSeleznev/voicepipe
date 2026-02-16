@@ -827,7 +827,7 @@ def build_app():
 def main():
     demo = build_app()
     demo.queue(default_concurrency_limit=1)
-    demo.launch()
+    demo.launch(show_error=True)
 
 
 if __name__ == "__main__":
